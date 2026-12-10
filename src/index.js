@@ -1,6 +1,6 @@
 
 import api, { route } from '@forge/api';
-
+import { createSign, createPrivateKey } from 'node:crypto';
 /**
  * Converts Jira rich-text document content into readable text.
  */
@@ -476,6 +476,263 @@ export async function searchAffectedJiraIssues(payload) {
       success: false,
       keyword,
       message: 'Unable to search Jira issues. Check the Forge logs.'
+    };
+  }
+}
+
+/**
+ * Creates a GitHub App JWT and exchanges it for a short-lived
+ * installation access token.
+ */
+async function getGitHubInstallationToken() {
+  const appId = process.env.GITHUB_APP_ID;
+  const installationId = process.env.GITHUB_INSTALLATION_ID;
+  const privateKeyRaw = process.env.GITHUB_APP_PRIVATE_KEY;
+
+  const privateKey = privateKeyRaw
+    ?.replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!appId || !installationId || !privateKey) {
+    throw new Error('GitHub App configuration is incomplete.');
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+
+  const encode = (value) =>
+    Buffer.from(JSON.stringify(value)).toString('base64url');
+
+  const header = encode({ alg: 'RS256', typ: 'JWT' });
+  const payload = encode({
+    iat: now - 60,
+    exp: now + 540,
+    iss: appId
+  });
+
+  const unsignedToken = `${header}.${payload}`;
+
+  const keyObject = createPrivateKey(privateKey); const signer = createSign('RSA-SHA256');
+  signer.update(unsignedToken);
+  signer.end();
+
+  const signature = signer.sign(keyObject, 'base64url');
+  const jwt = `${unsignedToken}.${signature}`;
+
+  const response = await api.fetch(
+    `https://api.github.com/app/installations/${installationId}/access_tokens`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28'
+      }
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `GitHub installation authentication failed: HTTP ${response.status}`
+    );
+  }
+
+  const data = await response.json();
+
+  if (!data.token) {
+    throw new Error('GitHub did not return an installation token.');
+  }
+
+  return data.token;
+}
+
+/**
+ * Reads GitHub repository evidence associated with a Jira issue.
+ * Read-only. Never modifies GitHub or Jira.
+ */
+export async function getGitHubEvidence(payload) {
+  const issueKey = String(payload?.issueKey || '')
+    .trim()
+    .toUpperCase();
+
+  if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
+    return {
+      success: false,
+      message: 'Provide a valid Jira issue key, such as DESIGN-8.'
+    };
+  }
+
+  const owner = 'harishragavvv';
+  const repo = 'DecisionGuardPro';
+
+  try {
+    const token = await getGitHubInstallationToken();
+
+    const githubRequest = async (path) => {
+      const response = await api.fetch(
+        `https://api.github.com${path}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28'
+          }
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(`GitHub API returned HTTP ${response.status}.`);
+      }
+
+      return response.json();
+    };
+
+    const [branches, pullRequests] = await Promise.all([
+      githubRequest(
+        `/repos/${owner}/${repo}/branches?per_page=100`
+      ),
+      githubRequest(
+        `/repos/${owner}/${repo}/pulls?state=all&per_page=50`
+      )
+    ]);
+
+    const relatedBranches = branches.filter((branch) =>
+      branch.name.toUpperCase().includes(issueKey)
+    );
+
+    const relatedPullRequests = pullRequests.filter((pr) => {
+      const searchableText = [
+        pr.title,
+        pr.body || '',
+        pr.head?.ref || '',
+        pr.base?.ref || ''
+      ].join(' ').toUpperCase();
+
+      return searchableText.includes(issueKey);
+    });
+
+
+    const commitResults = await Promise.all(
+      relatedBranches.slice(0, 5).map(async (branch) => {
+        const branchCommits = await githubRequest(
+          `/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(branch.name)}&per_page=10`
+        );
+
+        return Promise.all(
+          branchCommits
+            .filter((commit) =>
+              commit.commit?.message?.toUpperCase().includes(issueKey)
+              || branch.name.toUpperCase().includes(issueKey)
+            )
+            .map(async (commit) => {
+              const details = await githubRequest(
+                `/repos/${owner}/${repo}/commits/${commit.sha}`
+              );
+
+              const files = details.files || [];
+
+              return {
+                sha: commit.sha,
+                message: commit.commit?.message || '',
+                author: commit.commit?.author?.name || 'Unknown',
+                date: commit.commit?.author?.date || null,
+                url: commit.html_url,
+                branch: branch.name,
+                changedFiles: files.map((file) => ({
+                  filename: file.filename,
+                  status: file.status,
+                  additions: file.additions,
+                  deletions: file.deletions,
+                  changes: file.changes,
+                  patch: file.patch || null
+                })),
+                hasFileChanges: files.length > 0,
+                filesComplete: files.length < 300
+              };
+            })
+        );
+      })
+    );
+
+    const commits = commitResults
+      .flat()
+      .filter((commit) => commit.hasFileChanges);
+
+
+    const pullRequestEvidence = await Promise.all(
+      relatedPullRequests.slice(0, 10).map(async (pr) => {
+        try {
+          const files = await githubRequest(
+            `/repos/${owner}/${repo}/pulls/${pr.number}/files?per_page=100`
+          );
+
+          return {
+            number: pr.number,
+            title: pr.title,
+            state: pr.state,
+            merged: Boolean(pr.merged_at),
+            headBranch: pr.head?.ref || '',
+            baseBranch: pr.base?.ref || '',
+            url: pr.html_url,
+            files: files.map((file) => ({
+              filename: file.filename,
+              status: file.status,
+              additions: file.additions,
+              deletions: file.deletions,
+              changes: file.changes,
+              patch: file.patch || null
+            })),
+            filesComplete: files.length < 100
+          };
+        } catch (error) {
+          console.error(
+            `Unable to retrieve files for PR ${pr.number}:`,
+            error
+          );
+
+          return {
+            number: pr.number,
+            title: pr.title,
+            url: pr.html_url,
+            files: [],
+            filesComplete: false,
+            error: 'Unable to retrieve pull request files.'
+          };
+        }
+      })
+    );
+
+    return {
+      success: true,
+      repository: `${owner}/${repo}`,
+      issueKey,
+      counts: {
+        branches: relatedBranches.length,
+        commits: commits.length,
+        pullRequests: relatedPullRequests.length
+      },
+      branches: relatedBranches.map((branch) => ({
+        name: branch.name,
+        url: `https://github.com/${owner}/${repo}/tree/${encodeURIComponent(branch.name)}`
+      })),
+      commits,
+      pullRequests: pullRequestEvidence,
+      evidenceLimitations: [
+        'An empty commit is not proof of implementation.',
+        'A branch name or commit message alone is not proof of implementation.',
+        'A pull request is not proof of merged or deployed code.',
+        'Changed-file patches must be inspected against the approved decision.',
+        'This search only checks branch names, commit messages on matching branches, and pull request text.'
+      ],
+      message: 'GitHub evidence retrieved. Assess implementation using actual changed-file evidence; do not infer implementation from metadata alone.'
+    };
+  } catch (error) {
+    console.error('GitHub evidence retrieval error:', error);
+
+    return {
+      success: false,
+      issueKey,
+      repository: `${owner}/${repo}`,
+      message: error.message || 'Unable to retrieve GitHub evidence.'
     };
   }
 }
