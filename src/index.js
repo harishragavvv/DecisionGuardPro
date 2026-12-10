@@ -549,6 +549,7 @@ async function getGitHubInstallationToken() {
  * Reads GitHub repository evidence associated with a Jira issue.
  * Read-only. Never modifies GitHub or Jira.
  */
+
 export async function getGitHubEvidence(payload) {
   const issueKey = String(payload?.issueKey || '')
     .trim()
@@ -557,12 +558,51 @@ export async function getGitHubEvidence(payload) {
   if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey)) {
     return {
       success: false,
+      evidenceStatus: 'unavailable',
+      coverageStatus: 'unavailable',
       message: 'Provide a valid Jira issue key, such as DESIGN-8.'
     };
   }
 
   const owner = 'harishragavvv';
   const repo = 'DecisionGuardPro';
+  const repository = `${owner}/${repo}`;
+
+  const warnings = [];
+
+  const limitations = [
+    'An empty commit is not proof of implementation.',
+    'A branch name or commit message alone is not proof of implementation.',
+    'A pull request is not proof of merged or deployed code.',
+    'Changed-file patches must be inspected against the approved decision.',
+    'This search only checks branch names, commit messages on matching branches, and pull request text.',
+    'This is targeted issue-linked evidence retrieval, not a repository-wide audit.',
+    'Merged code is not proof of deployment.'
+  ];
+
+  const emptyResult = {
+    success: false,
+    evidenceStatus: 'unavailable',
+    coverageStatus: 'unavailable',
+    repository,
+    issueKey,
+    counts: {
+      branches: 0,
+      commits: 0,
+      pullRequests: 0,
+      commitsWithPatches: 0,
+      pullRequestsWithPatches: 0
+    },
+    branches: [],
+    commits: [],
+    pullRequests: [],
+    warnings,
+    evidenceLimitations: limitations,
+    coverage: {
+      scope: 'issue-linked-only',
+      repositoryWide: false
+    }
+  };
 
   try {
     const token = await getGitHubInstallationToken();
@@ -580,26 +620,94 @@ export async function getGitHubEvidence(payload) {
       );
 
       if (!response.ok) {
-        throw new Error(`GitHub API returned HTTP ${response.status}.`);
+        throw new Error(
+          `GitHub API returned HTTP ${response.status}.`
+        );
       }
 
       return response.json();
     };
 
-    const [branches, pullRequests] = await Promise.all([
-      githubRequest(
-        `/repos/${owner}/${repo}/branches?per_page=100`
-      ),
-      githubRequest(
-        `/repos/${owner}/${repo}/pulls?state=all&per_page=50`
-      )
-    ]);
+    const githubListRequest = async (path) => {
+      const response = await api.fetch(
+        `https://api.github.com${path}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28'
+          }
+        }
+      );
 
-    const relatedBranches = branches.filter((branch) =>
+      if (!response.ok) {
+        throw new Error(
+          `GitHub API returned HTTP ${response.status}.`
+        );
+      }
+
+      const data = await response.json();
+      const linkHeader = response.headers?.get('link') || '';
+
+      return {
+        data,
+        hasNextPage: /rel="next"/i.test(linkHeader)
+      };
+    };
+
+    // Retrieve branch and pull-request listings independently.
+    const [branchResult, pullRequestResult] =
+      await Promise.allSettled([
+        githubListRequest(
+          `/repos/${owner}/${repo}/branches?per_page=100`
+        ),
+        githubListRequest(
+          `/repos/${owner}/${repo}/pulls?state=all&per_page=50`
+        )
+      ]);
+
+    const branchesAvailable =
+      branchResult.status === 'fulfilled';
+
+    const pullRequestsAvailable =
+      pullRequestResult.status === 'fulfilled';
+
+    if (!branchesAvailable) {
+      warnings.push(
+        `Branch listing failed: ${branchResult.reason?.message || 'Unknown error.'}`
+      );
+    }
+
+    if (!pullRequestsAvailable) {
+      warnings.push(
+        `Pull request listing failed: ${pullRequestResult.reason?.message || 'Unknown error.'}`
+      );
+    }
+
+    if (!branchesAvailable && !pullRequestsAvailable) {
+      return {
+        ...emptyResult,
+        message:
+          'GitHub evidence is unavailable because both branch and pull request retrieval failed.',
+        warnings
+      };
+    }
+
+    const branchData = branchesAvailable
+      ? branchResult.value.data
+      : [];
+
+    const pullRequestData = pullRequestsAvailable
+      ? pullRequestResult.value.data
+      : [];
+
+    // Identify issue-related branches.
+    const relatedBranches = branchData.filter((branch) =>
       branch.name.toUpperCase().includes(issueKey)
     );
 
-    const relatedPullRequests = pullRequests.filter((pr) => {
+    // Identify issue-related pull requests.
+    const relatedPullRequests = pullRequestData.filter((pr) => {
       const searchableText = [
         pr.title,
         pr.body || '',
@@ -610,59 +718,248 @@ export async function getGitHubEvidence(payload) {
       return searchableText.includes(issueKey);
     });
 
+    // Detect incomplete listing results.
+    if (
+      branchesAvailable &&
+      (branchResult.value.hasNextPage || branchData.length >= 100)
+    ) {
+      warnings.push(
+        'Branch listing may be incomplete: additional pages may contain branches not inspected.'
+      );
+    }
+
+    if (
+      pullRequestsAvailable &&
+      (
+        pullRequestResult.value.hasNextPage ||
+        pullRequestData.length >= 50
+      )
+    ) {
+      warnings.push(
+        'Pull request listing may be incomplete: additional pages may contain relevant pull requests.'
+      );
+    }
+
+    // Inspect up to five related branches.
+    const branchesToInspect = relatedBranches.slice(0, 5);
+
+    if (relatedBranches.length > 5) {
+      warnings.push(
+        'Only the first five matching branches were inspected for commits.'
+      );
+    }
 
     const commitResults = await Promise.all(
-      relatedBranches.slice(0, 5).map(async (branch) => {
-        const branchCommits = await githubRequest(
-          `/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(branch.name)}&per_page=10`
-        );
+      branchesToInspect.map(async (branch) => {
+        try {
+          const result = await githubListRequest(
+            `/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(branch.name)}&per_page=10`
+          );
 
-        return Promise.all(
-          branchCommits
-            .filter((commit) =>
-              commit.commit?.message?.toUpperCase().includes(issueKey)
-              || branch.name.toUpperCase().includes(issueKey)
-            )
-            .map(async (commit) => {
-              const details = await githubRequest(
-                `/repos/${owner}/${repo}/commits/${commit.sha}`
-              );
+          if (
+            result.hasNextPage ||
+            result.data.length >= 10
+          ) {
+            warnings.push(
+              `Commit history for branch ${branch.name} may be incomplete; only the first ten commits were inspected.`
+            );
+          }
 
-              const files = details.files || [];
+          const matchingCommits = result.data.filter((commit) =>
+            commit.commit?.message?.toUpperCase().includes(issueKey) ||
+            branch.name.toUpperCase().includes(issueKey)
+          );
 
-              return {
-                sha: commit.sha,
-                message: commit.commit?.message || '',
-                author: commit.commit?.author?.name || 'Unknown',
-                date: commit.commit?.author?.date || null,
-                url: commit.html_url,
-                branch: branch.name,
-                changedFiles: files.map((file) => ({
+          return Promise.all(
+            matchingCommits.map(async (commit) => {
+              try {
+                const details = await githubRequest(
+                  `/repos/${owner}/${repo}/commits/${commit.sha}`
+                );
+
+                const files = details.files || [];
+
+                const changedFiles = files.map((file) => ({
                   filename: file.filename,
                   status: file.status,
                   additions: file.additions,
                   deletions: file.deletions,
                   changes: file.changes,
-                  patch: file.patch || null
-                })),
-                hasFileChanges: files.length > 0,
-                filesComplete: files.length < 300
-              };
+                  patch: file.patch || null,
+                  patchAvailable: Boolean(file.patch)
+                }));
+
+                const patchesAvailable = changedFiles.every(
+                  (file) => file.patchAvailable
+                );
+
+                if (
+                  !patchesAvailable &&
+                  changedFiles.length > 0
+                ) {
+                  warnings.push(
+                    `One or more file patches are unavailable for commit ${commit.sha}.`
+                  );
+                }
+
+                const filesComplete = files.length < 300;
+
+                if (!filesComplete) {
+                  warnings.push(
+                    `Commit ${commit.sha} may have truncated file details.`
+                  );
+                }
+
+                return {
+                  sha: commit.sha,
+                  message: commit.commit?.message || '',
+                  author: commit.commit?.author?.name || 'Unknown',
+                  date: commit.commit?.author?.date || null,
+                  url: commit.html_url,
+                  branch: branch.name,
+                  changedFiles,
+                  hasFileChanges: files.length > 0,
+                  patchesAvailable,
+                  filesComplete,
+                  retrievalStatus: 'retrieved'
+                };
+              } catch (error) {
+                warnings.push(
+                  `Unable to retrieve changed-file details for commit ${commit.sha}: ${error.message}`
+                );
+
+                return {
+                  sha: commit.sha,
+                  message: commit.commit?.message || '',
+                  author: commit.commit?.author?.name || 'Unknown',
+                  date: commit.commit?.author?.date || null,
+                  url: commit.html_url,
+                  branch: branch.name,
+                  changedFiles: [],
+                  hasFileChanges: false,
+                  patchesAvailable: false,
+                  filesComplete: false,
+                  retrievalStatus: 'partial',
+                  error: 'Unable to retrieve commit file details.'
+                };
+              }
             })
-        );
+          );
+        } catch (error) {
+          warnings.push(
+            `Unable to retrieve commits for branch ${branch.name}: ${error.message}`
+          );
+
+          return [];
+        }
       })
     );
 
-    const commits = commitResults
-      .flat()
-      .filter((commit) => commit.hasFileChanges);
+    // Deduplicate commits by SHA and preserve every branch association.
+    const commitMap = new Map();
 
+    for (const commit of commitResults.flat()) {
+      const existingCommit = commitMap.get(commit.sha);
+
+      if (existingCommit) {
+        if (!existingCommit.branches.includes(commit.branch)) {
+          existingCommit.branches.push(commit.branch);
+        }
+
+        // Prefer successfully retrieved details over failed retrievals.
+        if (
+          existingCommit.retrievalStatus !== 'retrieved' &&
+          commit.retrievalStatus === 'retrieved'
+        ) {
+          const branches = existingCommit.branches;
+
+          commitMap.set(commit.sha, {
+            ...commit,
+            branches
+          });
+        }
+      } else {
+        commitMap.set(commit.sha, {
+          ...commit,
+          branches: [commit.branch]
+        });
+      }
+    }
+
+    const commits = Array.from(commitMap.values()).map(
+      (commit) => ({
+        ...commit,
+        branch: commit.branches[0]
+      })
+    );
+
+    // Retrieve changed-file details for up to ten related PRs.
+    const pullRequestsToInspect =
+      relatedPullRequests.slice(0, 10);
+
+    if (relatedPullRequests.length > 10) {
+      warnings.push(
+        'Only the first ten matching pull requests were inspected for changed files.'
+      );
+    }
 
     const pullRequestEvidence = await Promise.all(
-      relatedPullRequests.slice(0, 10).map(async (pr) => {
+      pullRequestsToInspect.map(async (pr) => {
         try {
-          const files = await githubRequest(
+          const result = await githubListRequest(
             `/repos/${owner}/${repo}/pulls/${pr.number}/files?per_page=100`
+          );
+
+          const files = result.data || [];
+
+          const mappedFiles = files.map((file) => ({
+            filename: file.filename,
+            status: file.status,
+            additions: file.additions,
+            deletions: file.deletions,
+            changes: file.changes,
+            patch: file.patch || null,
+            patchAvailable: Boolean(file.patch)
+          }));
+
+          const patchesAvailable = mappedFiles.every(
+            (file) => file.patchAvailable
+          );
+
+          if (
+            !patchesAvailable &&
+            mappedFiles.length > 0
+          ) {
+            warnings.push(
+              `One or more file patches are unavailable for pull request #${pr.number}.`
+            );
+          }
+
+          const filesComplete =
+            !result.hasNextPage && files.length < 100;
+
+          if (!filesComplete) {
+            warnings.push(
+              `Changed-file details for pull request #${pr.number} may be incomplete.`
+            );
+          }
+
+          return {
+            number: pr.number,
+            title: pr.title,
+            state: pr.state,
+            merged: Boolean(pr.merged_at),
+            headBranch: pr.head?.ref || '',
+            baseBranch: pr.base?.ref || '',
+            url: pr.html_url,
+            files: mappedFiles,
+            patchesAvailable,
+            filesComplete,
+            retrievalStatus: 'retrieved'
+          };
+        } catch (error) {
+          warnings.push(
+            `Unable to retrieve files for pull request #${pr.number}: ${error.message}`
           );
 
           return {
@@ -673,66 +970,116 @@ export async function getGitHubEvidence(payload) {
             headBranch: pr.head?.ref || '',
             baseBranch: pr.base?.ref || '',
             url: pr.html_url,
-            files: files.map((file) => ({
-              filename: file.filename,
-              status: file.status,
-              additions: file.additions,
-              deletions: file.deletions,
-              changes: file.changes,
-              patch: file.patch || null
-            })),
-            filesComplete: files.length < 100
-          };
-        } catch (error) {
-          console.error(
-            `Unable to retrieve files for PR ${pr.number}:`,
-            error
-          );
-
-          return {
-            number: pr.number,
-            title: pr.title,
-            url: pr.html_url,
             files: [],
+            patchesAvailable: false,
             filesComplete: false,
+            retrievalStatus: 'partial',
             error: 'Unable to retrieve pull request files.'
           };
         }
       })
     );
 
+    // Count unique commits with usable file patches.
+    const commitsWithPatches = commits.filter(
+      (commit) =>
+        commit.hasFileChanges &&
+        commit.patchesAvailable &&
+        commit.filesComplete &&
+        commit.retrievalStatus === 'retrieved'
+    ).length;
+
+    const pullRequestsWithPatches =
+      pullRequestEvidence.filter(
+        (pr) =>
+          pr.files.length > 0 &&
+          pr.patchesAvailable &&
+          pr.filesComplete &&
+          pr.retrievalStatus === 'retrieved'
+      ).length;
+
+    // Empty commits are successfully retrieved metadata,
+    // not failed evidence retrieval.
+    const hasIncompleteCommitEvidence = commits.some(
+      (commit) =>
+        commit.retrievalStatus !== 'retrieved' ||
+        (
+          commit.hasFileChanges &&
+          (
+            !commit.patchesAvailable ||
+            !commit.filesComplete
+          )
+        )
+    );
+
+    const hasIncompletePullRequestEvidence =
+      pullRequestEvidence.some(
+        (pr) =>
+          !pr.filesComplete ||
+          !pr.patchesAvailable ||
+          pr.retrievalStatus !== 'retrieved'
+      );
+
+    const evidenceIsPartial =
+      warnings.length > 0 ||
+      hasIncompleteCommitEvidence ||
+      hasIncompletePullRequestEvidence;
+
+    const evidenceStatus = evidenceIsPartial
+      ? 'partial'
+      : 'complete_within_limits';
+
     return {
       success: true,
-      repository: `${owner}/${repo}`,
+      evidenceStatus,
+      coverageStatus: evidenceStatus,
+      repository,
       issueKey,
+
       counts: {
         branches: relatedBranches.length,
         commits: commits.length,
-        pullRequests: relatedPullRequests.length
+        pullRequests: relatedPullRequests.length,
+        commitsWithPatches,
+        pullRequestsWithPatches
       },
+
       branches: relatedBranches.map((branch) => ({
         name: branch.name,
         url: `https://github.com/${owner}/${repo}/tree/${encodeURIComponent(branch.name)}`
       })),
+
       commits,
       pullRequests: pullRequestEvidence,
-      evidenceLimitations: [
-        'An empty commit is not proof of implementation.',
-        'A branch name or commit message alone is not proof of implementation.',
-        'A pull request is not proof of merged or deployed code.',
-        'Changed-file patches must be inspected against the approved decision.',
-        'This search only checks branch names, commit messages on matching branches, and pull request text.'
-      ],
-      message: 'GitHub evidence retrieved. Assess implementation using actual changed-file evidence; do not infer implementation from metadata alone.'
+      warnings,
+      evidenceLimitations: limitations,
+
+      coverage: {
+        scope: 'issue-linked-only',
+        repositoryWide: false,
+        branchListingAvailable: branchesAvailable,
+        pullRequestListingAvailable: pullRequestsAvailable,
+        branchesInspectedForCommits: branchesToInspect.length,
+        branchListingLimit: 100,
+        commitsPerBranchLimit: 10,
+        pullRequestListingLimit: 50,
+        pullRequestsInspectedForFiles:
+          pullRequestsToInspect.length,
+        pullRequestFilesPerPageLimit: 100
+      },
+
+      message: evidenceIsPartial
+        ? 'GitHub evidence was partially retrieved. Review warnings and missing patches before assessing implementation.'
+        : 'GitHub evidence was retrieved within the declared search limits. This is not a repository-wide audit.'
     };
   } catch (error) {
     console.error('GitHub evidence retrieval error:', error);
 
     return {
-      success: false,
-      issueKey,
-      repository: `${owner}/${repo}`,
-      message: error.message || 'Unable to retrieve GitHub evidence.'
+      ...emptyResult,
+      message: 'GitHub evidence retrieval failed.',
+      retrievalError:
+        error.message || 'Unknown GitHub retrieval error.'
     };
   }
 }
