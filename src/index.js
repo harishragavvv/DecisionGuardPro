@@ -1032,7 +1032,7 @@ export async function getGitHubEvidence(payload) {
     return {
       success: true,
       evidenceStatus,
-      coverageStatus: evidenceStatus,
+      coverageStatus: 'issue_linked_only',
       repository,
       issueKey,
 
